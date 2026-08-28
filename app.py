@@ -5,10 +5,6 @@ import threading
 
 app = Flask(__name__)
 
-# ---------------------------------------------------------
-# Fixed DAG
-# ---------------------------------------------------------
-
 DAG = [
     "verify_data",
     "prepare",
@@ -27,10 +23,6 @@ PARENT = {
     "publish": "register",
 }
 
-# ---------------------------------------------------------
-# Required inputs
-# ---------------------------------------------------------
-
 REQUIRED_INPUTS = [
     "generation",
     "checksum",
@@ -46,53 +38,17 @@ REQUIRED_INPUTS = [
     "publishConfig",
 ]
 
-# Inputs used by each node when constructing its cache key.
-INPUT_DEPENDENCIES = {
-    "verify_data": [
-        "generation",
-        "checksum",
-    ],
-    "prepare": [
-        "canonicalData",
-        "prepareCode",
-        "prepareConfig",
-    ],
-    "train": [
-        "prepareArtifact",
-        "trainCode",
-        "trainConfig",
-        "runtime",
-    ],
-    "evaluate": [
-        "trainArtifact",
-        "canonicalData",
-        "evaluateCode",
-        "evaluateConfig",
-    ],
-    "register": [
-        "evaluateArtifact",
-        "schemaDigest",
-    ],
-    "publish": [
-        "registerArtifact",
-        "publishConfig",
-    ],
-}
+MAX_SAFE_INTEGER = 2**53 - 1
 
-# ---------------------------------------------------------
-# Global persistent state
-#
-# state[session] contains everything belonging to that session.
-# ---------------------------------------------------------
+# All controller state is isolated by session.
+SESSIONS = {}
 
-state = {}
-
-lock = threading.RLock()
+LOCK = threading.RLock()
 
 
-# ---------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------
+# =========================================================
+# JSON / hashing helpers
+# =========================================================
 
 def compact_json(value):
     return json.dumps(
@@ -102,32 +58,13 @@ def compact_json(value):
     )
 
 
-def sha256_json_array(values):
-    data = compact_json(values).encode("utf-8")
-    return hashlib.sha256(data).hexdigest()
-
-
-def is_safe_integer(value):
-    # JSON numbers represented by Python ints are exact.
-    # Safe JS integer range:
-    # 1 ... 2^53 - 1
-    return (
-        isinstance(value, int)
-        and not isinstance(value, bool)
-        and 1 <= value <= (2**53 - 1)
-    )
-
-
-def is_non_empty_string(value):
-    return isinstance(value, str) and len(value) > 0
-
-
-def canonical_request_inputs(inputs):
+def canonical_inputs(inputs):
     """
-    Inputs are compared using compact canonical JSON.
+    Canonical representation used to compare the complete
+    inputs object, including extra metadata.
 
-    sort_keys=True makes object key ordering irrelevant while
-    preserving array order.
+    Object key order does not matter.
+    Array order does matter.
     """
     return json.dumps(
         inputs,
@@ -137,161 +74,39 @@ def canonical_request_inputs(inputs):
     )
 
 
-def make_event_canonical(event):
-    return json.dumps(
-        event,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
+def sha256_array(values):
+    """
+    Lowercase SHA-256 over UTF-8 compact JSON array.
+    """
+    raw = compact_json(values).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
-def valid_digest(value):
+def safe_int(value):
     return (
-        isinstance(value, str)
-        and len(value) > 0
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 1 <= value <= MAX_SAFE_INTEGER
     )
 
 
-def receipt_for(node, key):
-    return f"receipt:{node}:{key}"
+def nonempty_string(value):
+    return isinstance(value, str) and len(value) > 0
 
 
-def node_key(session_state, node):
-    """
-    Calculate the content-addressed key for a node.
+# =========================================================
+# Session state
+# =========================================================
 
-    A node is only keyable if all of its dependencies are available.
-    """
-
-    inputs = session_state["inputs"]
-
-    if node == "verify_data":
-        return sha256_json_array([
-            inputs["generation"],
-            inputs["checksum"],
-        ])
-
-    if node == "prepare":
-        verify_artifact = session_state["artifacts"].get("verify_data")
-        if verify_artifact is None:
-            return None
-
-        return sha256_json_array([
-            inputs["canonicalData"],
-            inputs["prepareCode"],
-            inputs["prepareConfig"],
-        ])
-
-    if node == "train":
-        prepare_artifact = session_state["artifacts"].get("prepare")
-        if prepare_artifact is None:
-            return None
-
-        return sha256_json_array([
-            prepare_artifact,
-            inputs["trainCode"],
-            inputs["trainConfig"],
-            inputs["runtime"],
-        ])
-
-    if node == "evaluate":
-        train_artifact = session_state["artifacts"].get("train")
-        if train_artifact is None:
-            return None
-
-        return sha256_json_array([
-            train_artifact,
-            inputs["canonicalData"],
-            inputs["evaluateCode"],
-            inputs["evaluateConfig"],
-        ])
-
-    if node == "register":
-        evaluate_artifact = session_state["artifacts"].get("evaluate")
-        if evaluate_artifact is None:
-            return None
-
-        return sha256_json_array([
-            evaluate_artifact,
-            inputs["schemaDigest"],
-        ])
-
-    if node == "publish":
-        register_artifact = session_state["artifacts"].get("register")
-        if register_artifact is None:
-            return None
-
-        return sha256_json_array([
-            register_artifact,
-            inputs["publishConfig"],
-        ])
-
-    return None
-
-
-def dependency_digests(session_state, node, key):
-    """
-    Response dependencyDigests.
-
-    Contains named inputs plus cacheKey.
-    """
-
-    inputs = session_state["inputs"]
-    result = {}
-
-    if node == "verify_data":
-        result["generation"] = inputs["generation"]
-        result["checksum"] = inputs["checksum"]
-
-    elif node == "prepare":
-        result["canonicalData"] = inputs["canonicalData"]
-        result["prepareCode"] = inputs["prepareCode"]
-        result["prepareConfig"] = inputs["prepareConfig"]
-
-    elif node == "train":
-        result["prepareArtifact"] = session_state["artifacts"]["prepare"]
-        result["trainCode"] = inputs["trainCode"]
-        result["trainConfig"] = inputs["trainConfig"]
-        result["runtime"] = inputs["runtime"]
-
-    elif node == "evaluate":
-        result["trainArtifact"] = session_state["artifacts"]["train"]
-        result["canonicalData"] = inputs["canonicalData"]
-        result["evaluateCode"] = inputs["evaluateCode"]
-        result["evaluateConfig"] = inputs["evaluateConfig"]
-
-    elif node == "register":
-        result["evaluateArtifact"] = session_state["artifacts"]["evaluate"]
-        result["schemaDigest"] = inputs["schemaDigest"]
-
-    elif node == "publish":
-        result["registerArtifact"] = session_state["artifacts"]["register"]
-        result["publishConfig"] = inputs["publishConfig"]
-
-    result["cacheKey"] = key
-
-    return result
-
-
-# ---------------------------------------------------------
-# Session creation
-# ---------------------------------------------------------
-
-def create_session(revision, inputs, input_fingerprint):
+def new_session(revision, inputs):
     return {
         "revision": revision,
         "inputs": dict(inputs),
 
-        # Detects same revision with different inputs.
-        "inputFingerprint": input_fingerprint,
+        # Complete request input fingerprint.
+        "inputFingerprint": canonical_inputs(inputs),
 
-        # Current state for each node.
-        #
-        # None
-        # started
-        # retryable_failed
-        # succeeded
-        # terminal_failed
+        # Current revision's execution state.
         "nodes": {
             node: {
                 "status": None,
@@ -304,52 +119,245 @@ def create_session(revision, inputs, input_fingerprint):
             for node in DAG
         },
 
-        # Artifact made available by the current successful node.
+        # Artifacts explicitly made reusable by the current
+        # revision. Cache entries can also provide artifacts.
         "artifacts": {},
 
         # Successful content-addressed cache.
         #
         # cache[node][key] = {
-        #     artifactDigest,
-        #     eventId
+        #     "artifactDigest": ...,
+        #     "eventId": ...
         # }
         "cache": {
             node: {}
             for node in DAG
         },
 
-        # Event ID -> canonical event JSON
-        "eventIds": {},
-
-        # Permanently bound successful evidence:
+        # Immutable successful evidence.
         #
         # evidence[node][key] = {
-        #     artifactDigest,
-        #     eventId
+        #     "artifactDigest": ...,
+        #     "eventId": ...
         # }
         "evidence": {
             node: {}
             for node in DAG
         },
+
+        # eventId -> exact compact canonical event JSON
+        "eventIds": {},
     }
 
 
-# ---------------------------------------------------------
-# Validation
-# ---------------------------------------------------------
+# =========================================================
+# Cache / dependency logic
+# =========================================================
 
-def validate_request(body):
+def current_parent_artifact(session, node):
+    """
+    Return a reusable parent artifact.
+
+    IMPORTANT:
+    A parent is reusable either because:
+      1. it succeeded in the current revision, OR
+      2. its current content-addressed key has a cache hit.
+
+    This is the key fix for revision cache reuse.
+    """
+
+    parent = PARENT[node]
+
+    if parent is None:
+        return None
+
+    # First use an explicitly successful current artifact.
+    artifact = session["artifacts"].get(parent)
+
+    if artifact is not None:
+        return artifact
+
+    # Otherwise calculate the parent's current key.
+    parent_key = calculate_key(session, parent)
+
+    if parent_key is None:
+        return None
+
+    cache_entry = session["cache"][parent].get(parent_key)
+
+    if cache_entry is not None:
+        return cache_entry["artifactDigest"]
+
+    return None
+
+
+def parent_is_reusable(session, node):
+    parent = PARENT[node]
+
+    if parent is None:
+        return True
+
+    return current_parent_artifact(session, node) is not None
+
+
+def calculate_key(session, node):
+    """
+    Compute the node's content-addressed key.
+
+    The exact arrays are the ones specified by the problem.
+    """
+
+    inputs = session["inputs"]
+
+    if node == "verify_data":
+
+        return sha256_array([
+            inputs["generation"],
+            inputs["checksum"],
+        ])
+
+    if node == "prepare":
+
+        # Parent-gated.
+        if not parent_is_reusable(session, node):
+            return None
+
+        return sha256_array([
+            inputs["canonicalData"],
+            inputs["prepareCode"],
+            inputs["prepareConfig"],
+        ])
+
+    if node == "train":
+
+        prepare_artifact = current_parent_artifact(session, node)
+
+        if prepare_artifact is None:
+            return None
+
+        return sha256_array([
+            prepare_artifact,
+            inputs["trainCode"],
+            inputs["trainConfig"],
+            inputs["runtime"],
+        ])
+
+    if node == "evaluate":
+
+        train_artifact = current_parent_artifact(session, node)
+
+        if train_artifact is None:
+            return None
+
+        return sha256_array([
+            train_artifact,
+            inputs["canonicalData"],
+            inputs["evaluateCode"],
+            inputs["evaluateConfig"],
+        ])
+
+    if node == "register":
+
+        evaluate_artifact = current_parent_artifact(session, node)
+
+        if evaluate_artifact is None:
+            return None
+
+        return sha256_array([
+            evaluate_artifact,
+            inputs["schemaDigest"],
+        ])
+
+    if node == "publish":
+
+        register_artifact = current_parent_artifact(session, node)
+
+        if register_artifact is None:
+            return None
+
+        return sha256_array([
+            register_artifact,
+            inputs["publishConfig"],
+        ])
+
+    return None
+
+
+def cache_entry(session, node):
+    key = calculate_key(session, node)
+
+    if key is None:
+        return None
+
+    return session["cache"][node].get(key)
+
+
+def dependency_digests(session, node, key):
+    """
+    Response dependencyDigests contains the named inputs plus
+    cacheKey.
+
+    Parent artifact dependencies are represented exactly where
+    the DAG key definition requires them.
+    """
+
+    inputs = session["inputs"]
+    result = {}
+
+    if node == "verify_data":
+        result["generation"] = inputs["generation"]
+        result["checksum"] = inputs["checksum"]
+
+    elif node == "prepare":
+        result["canonicalData"] = inputs["canonicalData"]
+        result["prepareCode"] = inputs["prepareCode"]
+        result["prepareConfig"] = inputs["prepareConfig"]
+
+    elif node == "train":
+        result["prepareArtifact"] = current_parent_artifact(
+            session, node
+        )
+        result["trainCode"] = inputs["trainCode"]
+        result["trainConfig"] = inputs["trainConfig"]
+        result["runtime"] = inputs["runtime"]
+
+    elif node == "evaluate":
+        result["trainArtifact"] = current_parent_artifact(
+            session, node
+        )
+        result["canonicalData"] = inputs["canonicalData"]
+        result["evaluateCode"] = inputs["evaluateCode"]
+        result["evaluateConfig"] = inputs["evaluateConfig"]
+
+    elif node == "register":
+        result["evaluateArtifact"] = current_parent_artifact(
+            session, node
+        )
+        result["schemaDigest"] = inputs["schemaDigest"]
+
+    elif node == "publish":
+        result["registerArtifact"] = current_parent_artifact(
+            session, node
+        )
+        result["publishConfig"] = inputs["publishConfig"]
+
+    result["cacheKey"] = key
+
+    return result
+
+
+# =========================================================
+# Validation
+# =========================================================
+
+def valid_request(body):
     if not isinstance(body, dict):
         return False
 
-    session = body.get("session")
-
-    if not is_non_empty_string(session):
+    if not nonempty_string(body.get("session")):
         return False
 
-    revision = body.get("revision")
-
-    if not is_safe_integer(revision):
+    if not safe_int(body.get("revision")):
         return False
 
     inputs = body.get("inputs")
@@ -357,23 +365,22 @@ def validate_request(body):
     if not isinstance(inputs, dict):
         return False
 
+    # All required inputs must be non-empty strings.
     for name in REQUIRED_INPUTS:
-        if not is_non_empty_string(inputs.get(name)):
+        if not nonempty_string(inputs.get(name)):
             return False
 
-    events = body.get("events")
-
-    if not isinstance(events, list):
+    if not isinstance(body.get("events"), list):
         return False
 
     return True
 
 
-def validate_event(event):
+def valid_event(event):
     if not isinstance(event, dict):
         return False
 
-    required = [
+    expected = {
         "eventId",
         "revision",
         "node",
@@ -382,22 +389,22 @@ def validate_event(event):
         "key",
         "artifactDigest",
         "receiptId",
-    ]
+    }
 
-    # Exactly the eight fields.
-    if set(event.keys()) != set(required):
+    # Exactly eight fields.
+    if set(event.keys()) != expected:
         return False
 
-    if not is_non_empty_string(event["eventId"]):
+    if not nonempty_string(event["eventId"]):
         return False
 
-    if not is_safe_integer(event["revision"]):
+    if not safe_int(event["revision"]):
         return False
 
     if event["node"] not in DAG:
         return False
 
-    if not is_safe_integer(event["attempt"]):
+    if not safe_int(event["attempt"]):
         return False
 
     if event["status"] not in {
@@ -408,197 +415,196 @@ def validate_event(event):
     }:
         return False
 
-    # Success requires artifact.
-    if event["status"] == "succeeded":
-        if not valid_digest(event["artifactDigest"]):
-            return False
+    if not nonempty_string(event["key"]):
+        return False
 
-    # Every other status requires null artifact.
+    # Success => artifact required.
+    if event["status"] == "succeeded":
+        if not nonempty_string(event["artifactDigest"]):
+            return False
     else:
+        # All non-success events require null artifact.
         if event["artifactDigest"] is not None:
             return False
 
-    # Register/publish success requires receipt.
+    # Exact receipt rule.
     if (
         event["status"] == "succeeded"
         and event["node"] in {"register", "publish"}
     ):
-        if not is_non_empty_string(event["receiptId"]):
+        expected_receipt = (
+            f"receipt:{event['node']}:{event['key']}"
+        )
+
+        if event["receiptId"] != expected_receipt:
             return False
 
-    # All other events require null receipt.
     else:
         if event["receiptId"] is not None:
             return False
 
-    # key must be non-empty for a usable event.
-    if not is_non_empty_string(event["key"]):
-        return False
-
     return True
 
 
-# ---------------------------------------------------------
-# Transaction snapshot
-# ---------------------------------------------------------
-
-def deep_copy_state(value):
-    return json.loads(json.dumps(value))
+def event_json(event):
+    return compact_json(event)
 
 
-# ---------------------------------------------------------
+# =========================================================
 # Event processing
-# ---------------------------------------------------------
+# =========================================================
 
-def process_event(session_state, event):
-    """
-    Returns:
-
-        "accepted"
-        "ignored"
-
-    or raises a conflict code.
-    """
-
+def process_event(session, event):
     event_id = event["eventId"]
-    event_json = make_event_canonical(event)
+    encoded = event_json(event)
 
     # -----------------------------------------------------
-    # Global event-ID replay/conflict
+    # Event ID replay
     # -----------------------------------------------------
 
-    if event_id in session_state["eventIds"]:
+    if event_id in session["eventIds"]:
 
-        previous = session_state["eventIds"][event_id]
-
-        if previous == event_json:
-            # Exact replay.
+        if session["eventIds"][event_id] == encoded:
             return "ignored"
 
         raise ValueError("EVENT_ID_CONFLICT")
 
     # -----------------------------------------------------
-    # Wrong revision is ignored.
+    # Wrong revision => ignore.
     # -----------------------------------------------------
 
-    if event["revision"] != session_state["revision"]:
+    if event["revision"] != session["revision"]:
+        return "ignored"
+
+    # -----------------------------------------------------
+    # Invalid event => ignore.
+    # -----------------------------------------------------
+
+    if not valid_event(event):
         return "ignored"
 
     node = event["node"]
 
     # -----------------------------------------------------
-    # Determine current key.
+    # Parent/key gating.
     # -----------------------------------------------------
 
-    current_key = node_key(session_state, node)
+    key = calculate_key(session, node)
 
-    # Wrong/unavailable key is ignored.
-    if current_key is None:
+    if key is None:
         return "ignored"
 
-    if event["key"] != current_key:
+    if event["key"] != key:
         return "ignored"
 
     # -----------------------------------------------------
-    # Validate event semantics.
+    # Current state.
     # -----------------------------------------------------
 
-    if not validate_event(event):
-        return "ignored"
+    current = session["nodes"][node]
 
-    current = session_state["nodes"][node]
-
-    current_status = current["status"]
+    status = current["status"]
     current_attempt = current["attempt"]
 
-    status = event["status"]
-    attempt = event["attempt"]
+    incoming_status = event["status"]
+    incoming_attempt = event["attempt"]
 
     # -----------------------------------------------------
-    # Successful cache/evidence already exists.
+    # Immutable successful evidence.
     # -----------------------------------------------------
 
-    evidence = session_state["evidence"][node].get(current_key)
+    evidence = session["evidence"][node].get(key)
 
     if evidence is not None:
 
-        if status == "succeeded":
-            if event["artifactDigest"] != evidence["artifactDigest"]:
-                raise ValueError("EVIDENCE_CONFLICT")
+        if (
+            incoming_status == "succeeded"
+            and event["artifactDigest"]
+            != evidence["artifactDigest"]
+        ):
+            raise ValueError("EVIDENCE_CONFLICT")
 
-            # Same evidence with a new event is a status conflict.
-            raise ValueError("STATUS_CONFLICT")
-
+        # Same artifact is still a new event, so it cannot
+        # mutate an already successful key.
         raise ValueError("STATUS_CONFLICT")
 
     # -----------------------------------------------------
-    # No current state.
+    # No previous state.
     # -----------------------------------------------------
 
-    if current_status is None:
+    if status is None:
 
-        if status == "started" and attempt == 1:
+        if (
+            incoming_status == "started"
+            and incoming_attempt == 1
+        ):
             current["status"] = "started"
-            current["attempt"] = attempt
-            current["key"] = current_key
+            current["attempt"] = 1
+            current["key"] = key
             current["startEventId"] = event_id
 
-            session_state["eventIds"][event_id] = event_json
+            session["eventIds"][event_id] = encoded
 
             return "accepted"
 
-        # Completion or attempt > 1 without start.
-        session_state["eventIds"][event_id] = event_json
+        # Completion / attempt > 1 without first start.
+        session["eventIds"][event_id] = encoded
         return "ignored"
 
     # -----------------------------------------------------
     # started(n)
     # -----------------------------------------------------
 
-    if current_status == "started":
+    if status == "started":
 
-        if attempt < current_attempt:
-            session_state["eventIds"][event_id] = event_json
+        if incoming_attempt < current_attempt:
+            session["eventIds"][event_id] = encoded
             return "ignored"
 
         if (
-            status in {
+            incoming_attempt == current_attempt
+            and incoming_status in {
                 "succeeded",
                 "retryable_failed",
                 "terminal_failed",
             }
-            and attempt == current_attempt
         ):
-            if status == "succeeded":
+
+            if incoming_status == "succeeded":
+
+                artifact = event["artifactDigest"]
 
                 current["status"] = "succeeded"
-                current["artifactDigest"] = event["artifactDigest"]
-                current["key"] = current_key
+                current["artifactDigest"] = artifact
                 current["successEventId"] = event_id
+                current["key"] = key
 
-                session_state["artifacts"][node] = event["artifactDigest"]
+                session["artifacts"][node] = artifact
 
-                # Immutable successful evidence.
-                session_state["evidence"][node][current_key] = {
-                    "artifactDigest": event["artifactDigest"],
+                # Immutable first successful evidence.
+                session["evidence"][node][key] = {
+                    "artifactDigest": artifact,
                     "eventId": event_id,
                 }
 
                 # Content-addressed cache.
-                session_state["cache"][node][current_key] = {
-                    "artifactDigest": event["artifactDigest"],
+                session["cache"][node][key] = {
+                    "artifactDigest": artifact,
                     "eventId": event_id,
                 }
 
-            elif status == "retryable_failed":
+            elif incoming_status == "retryable_failed":
+
                 current["status"] = "retryable_failed"
-                current["key"] = current_key
+                current["key"] = key
 
             else:
-                current["status"] = "terminal_failed"
-                current["key"] = current_key
 
-            session_state["eventIds"][event_id] = event_json
+                current["status"] = "terminal_failed"
+                current["key"] = key
+
+            session["eventIds"][event_id] = encoded
+
             return "accepted"
 
         raise ValueError("STATUS_CONFLICT")
@@ -607,20 +613,23 @@ def process_event(session_state, event):
     # retryable_failed(n)
     # -----------------------------------------------------
 
-    if current_status == "retryable_failed":
+    if status == "retryable_failed":
 
-        if attempt < current_attempt:
-            session_state["eventIds"][event_id] = event_json
+        if incoming_attempt < current_attempt:
+            session["eventIds"][event_id] = encoded
             return "ignored"
 
-        if status == "started" and attempt == current_attempt + 1:
-
+        if (
+            incoming_status == "started"
+            and incoming_attempt == current_attempt + 1
+        ):
             current["status"] = "started"
-            current["attempt"] = attempt
-            current["key"] = current_key
+            current["attempt"] = incoming_attempt
+            current["key"] = key
             current["startEventId"] = event_id
 
-            session_state["eventIds"][event_id] = event_json
+            session["eventIds"][event_id] = encoded
+
             return "accepted"
 
         raise ValueError("STATUS_CONFLICT")
@@ -629,122 +638,150 @@ def process_event(session_state, event):
     # terminal_failed
     # -----------------------------------------------------
 
-    if current_status == "terminal_failed":
+    if status == "terminal_failed":
         raise ValueError("STATUS_CONFLICT")
 
     # -----------------------------------------------------
     # succeeded
     # -----------------------------------------------------
 
-    if current_status == "succeeded":
+    if status == "succeeded":
         raise ValueError("STATUS_CONFLICT")
 
     raise ValueError("STATUS_CONFLICT")
 
 
-# ---------------------------------------------------------
-# Response construction
-# ---------------------------------------------------------
+# =========================================================
+# Response
+# =========================================================
 
-def build_nodes_response(session_state):
-    result = []
+def response_nodes(session):
+    output = []
 
-    # First calculate keys as state can make downstream nodes ready.
     for node in DAG:
 
-        current = session_state["nodes"][node]
-        key = node_key(session_state, node)
+        current = session["nodes"][node]
+        parent = PARENT[node]
 
-        dependency = PARENT[node]
+        # -------------------------------------------------
+        # Parent gating.
+        # -------------------------------------------------
 
-        # ---------------------------------------------
-        # Dependency unavailable
-        # ---------------------------------------------
+        if parent is not None:
 
-        if dependency is not None:
+            parent_key = calculate_key(session, parent)
+            parent_cache = (
+                session["cache"][parent].get(parent_key)
+                if parent_key is not None
+                else None
+            )
 
-            parent_state = session_state["nodes"][dependency]
+            parent_artifact = (
+                session["artifacts"].get(parent)
+            )
 
-            if parent_state["status"] == "terminal_failed":
+            parent_status = session["nodes"][parent]["status"]
 
-                result.append({
+            # Parent terminal in current execution.
+            if parent_status == "terminal_failed":
+
+                output.append({
                     "node": node,
                     "action": "block",
-                    "reasonCodes": ["UPSTREAM_TERMINAL"],
+                    "reasonCodes": [
+                        "UPSTREAM_TERMINAL"
+                    ],
                     "dependencyDigests": {},
                     "triggeringEventIds": [],
                 })
                 continue
 
-            if parent_state["status"] != "succeeded":
-
+            # Parent may be reusable through cache.
+            if (
+                parent_artifact is None
+                and parent_cache is None
+            ):
                 triggering = []
 
-                if parent_state["startEventId"] is not None:
-                    triggering.append(parent_state["startEventId"])
+                parent_start = session["nodes"][parent][
+                    "startEventId"
+                ]
 
-                result.append({
+                if parent_start is not None:
+                    triggering.append(parent_start)
+
+                output.append({
                     "node": node,
                     "action": "block",
-                    "reasonCodes": ["UPSTREAM_PENDING"],
+                    "reasonCodes": [
+                        "UPSTREAM_PENDING"
+                    ],
                     "dependencyDigests": {},
                     "triggeringEventIds": triggering,
                 })
                 continue
 
-        # ---------------------------------------------
-        # If no key, it is blocked.
-        # ---------------------------------------------
+        # -------------------------------------------------
+        # Current key.
+        # -------------------------------------------------
+
+        key = calculate_key(session, node)
 
         if key is None:
-            result.append({
+
+            output.append({
                 "node": node,
                 "action": "block",
-                "reasonCodes": ["UPSTREAM_PENDING"],
+                "reasonCodes": [
+                    "UPSTREAM_PENDING"
+                ],
                 "dependencyDigests": {},
                 "triggeringEventIds": [],
             })
             continue
 
-        # ---------------------------------------------
-        # Cached successful content.
-        # ---------------------------------------------
+        # -------------------------------------------------
+        # Cache hit.
+        # -------------------------------------------------
 
-        cache_entry = session_state["cache"][node].get(key)
+        cached = session["cache"][node].get(key)
 
-        if cache_entry is not None:
+        if cached is not None:
 
-            result.append({
+            output.append({
                 "node": node,
                 "action": "reuse",
-                "reasonCodes": ["CACHE_HIT"],
+                "reasonCodes": [
+                    "CACHE_HIT"
+                ],
                 "dependencyDigests": dependency_digests(
-                    session_state,
+                    session,
                     node,
                     key,
                 ),
                 "triggeringEventIds": [
-                    cache_entry["eventId"]
+                    cached["eventId"]
                 ],
             })
-
             continue
 
-        # ---------------------------------------------
-        # Current running state.
-        # ---------------------------------------------
+        # -------------------------------------------------
+        # Running.
+        # -------------------------------------------------
 
         if (
             current["status"] == "started"
             and current["key"] == key
         ):
 
-            result.append({
+            output.append({
                 "node": node,
                 "action": "block",
-                "reasonCodes": ["RUNNING"],
+                "reasonCodes": [
+                    "RUNNING"
+                ],
                 "dependencyDigests": dependency_digests(
-                    session_state,
+                    session,
                     node,
                     key,
                 ),
@@ -752,83 +789,86 @@ def build_nodes_response(session_state):
                     current["startEventId"]
                 ],
             })
-
             continue
 
-        # ---------------------------------------------
-        # Terminal failure.
-        # ---------------------------------------------
+        # -------------------------------------------------
+        # Terminal.
+        # -------------------------------------------------
 
         if (
             current["status"] == "terminal_failed"
             and current["key"] == key
         ):
 
-            result.append({
+            output.append({
                 "node": node,
                 "action": "block",
-                "reasonCodes": ["TERMINAL_FAILURE"],
+                "reasonCodes": [
+                    "TERMINAL_FAILURE"
+                ],
                 "dependencyDigests": dependency_digests(
-                    session_state,
+                    session,
                     node,
                     key,
                 ),
                 "triggeringEventIds": [],
             })
-
             continue
 
-        # ---------------------------------------------
+        # -------------------------------------------------
         # Retryable failure.
-        # ---------------------------------------------
+        # -------------------------------------------------
 
         if (
             current["status"] == "retryable_failed"
             and current["key"] == key
         ):
 
-            result.append({
+            output.append({
                 "node": node,
                 "action": "rerun",
-                "reasonCodes": ["RETRYABLE_FAILURE"],
+                "reasonCodes": [
+                    "RETRYABLE_FAILURE"
+                ],
                 "dependencyDigests": dependency_digests(
-                    session_state,
+                    session,
                     node,
                     key,
                 ),
                 "triggeringEventIds": [],
             })
-
             continue
 
-        # ---------------------------------------------
-        # Ready, no cache.
-        # ---------------------------------------------
+        # -------------------------------------------------
+        # Ready with cache miss.
+        # -------------------------------------------------
 
-        result.append({
+        output.append({
             "node": node,
             "action": "rerun",
-            "reasonCodes": ["CACHE_MISS"],
+            "reasonCodes": [
+                "CACHE_MISS"
+            ],
             "dependencyDigests": dependency_digests(
-                session_state,
+                session,
                 node,
                 key,
             ),
             "triggeringEventIds": [],
         })
 
-    return result
+    return output
 
 
-# ---------------------------------------------------------
+# =========================================================
 # POST /pipeline
-# ---------------------------------------------------------
+# =========================================================
 
 @app.route("/pipeline", methods=["POST"])
 def pipeline():
 
     # -----------------------------------------------------
-    # JSON request
+    # Request validation
     # -----------------------------------------------------
 
     if not request.is_json:
@@ -843,105 +883,104 @@ def pipeline():
             "error": "INVALID_REQUEST"
         }), 409
 
-    if not validate_request(body):
+    if not valid_request(body):
         return jsonify({
             "error": "INVALID_REQUEST"
         }), 409
 
-    session = body["session"]
+    session_id = body["session"]
     revision = body["revision"]
     inputs = body["inputs"]
     events = body["events"]
 
-    input_fingerprint = canonical_request_inputs(inputs)
+    with LOCK:
 
-    with lock:
+        # =================================================
+        # NEW SESSION
+        # =================================================
 
-        # -------------------------------------------------
-        # Existing session
-        # -------------------------------------------------
+        if session_id not in SESSIONS:
 
-        if session in state:
+            SESSIONS[session_id] = new_session(
+                revision,
+                inputs,
+            )
 
-            current_session = state[session]
+        else:
 
-            # New revision.
-            if revision > current_session["revision"]:
+            old = SESSIONS[session_id]
 
-                # New revision replaces inputs and clears
-                # attempt/terminal state.
-                #
-                # Successful cache entries remain.
-                new_session = create_session(
-                    revision,
-                    inputs,
-                    input_fingerprint,
-                )
-
-                # Preserve successful content-addressed cache.
-                new_session["cache"] = deep_copy_state(
-                    current_session["cache"]
-                )
-
-                # Preserve immutable evidence.
-                new_session["evidence"] = deep_copy_state(
-                    current_session["evidence"]
-                )
-
-                # Event IDs are revision/session scoped state,
-                # so old revision IDs should not be replayed
-                # into the new revision.
-                state[session] = new_session
-
+            # ---------------------------------------------
             # Older revision.
-            elif revision < current_session["revision"]:
+            # ---------------------------------------------
 
-                # The request itself is stale. Its events are
-                # simply ignored.
+            if revision < old["revision"]:
+
+                ignored = []
+
+                for event in events:
+                    if (
+                        isinstance(event, dict)
+                        and nonempty_string(
+                            event.get("eventId")
+                        )
+                    ):
+                        ignored.append(event["eventId"])
+
                 return jsonify({
-                    "revision": current_session["revision"],
+                    "revision": old["revision"],
                     "acceptedEventIds": [],
-                    "ignoredEventIds": [
-                        event.get("eventId")
-                        for event in events
-                        if isinstance(event, dict)
-                        and is_non_empty_string(event.get("eventId"))
-                    ],
-                    "nodes": build_nodes_response(
-                        current_session
-                    ),
+                    "ignoredEventIds": ignored,
+                    "nodes": response_nodes(old),
                 })
 
+            # ---------------------------------------------
             # Same revision.
-            else:
+            # ---------------------------------------------
+
+            if revision == old["revision"]:
 
                 if (
-                    current_session["inputFingerprint"]
-                    != input_fingerprint
+                    old["inputFingerprint"]
+                    != canonical_inputs(inputs)
                 ):
                     return jsonify({
                         "error": "REVISION_CONFLICT"
                     }), 409
 
-        # -------------------------------------------------
-        # New session.
-        # -------------------------------------------------
+            # ---------------------------------------------
+            # New revision.
+            # ---------------------------------------------
 
-        else:
+            elif revision > old["revision"]:
 
-            state[session] = create_session(
-                revision,
-                inputs,
-                input_fingerprint,
-            )
+                replacement = new_session(
+                    revision,
+                    inputs,
+                )
 
-        session_state = state[session]
+                # CRITICAL:
+                # successful cache survives revisions.
+                replacement["cache"] = json.loads(
+                    json.dumps(old["cache"])
+                )
 
-        # -------------------------------------------------
-        # Atomic batch processing.
-        # -------------------------------------------------
+                # Immutable successful evidence also survives.
+                replacement["evidence"] = json.loads(
+                    json.dumps(old["evidence"])
+                )
 
-        snapshot = deep_copy_state(session_state)
+                # Current attempts, terminal states,
+                # current artifacts and event IDs are cleared.
+                SESSIONS[session_id] = replacement
+
+        session = SESSIONS[session_id]
+
+        # =================================================
+        # Atomic event batch
+        # =================================================
+
+        before = json.loads(json.dumps(session))
 
         accepted = []
         ignored = []
@@ -950,12 +989,12 @@ def pipeline():
 
             for event in events:
 
-                # Invalid event structure is ignored.
-                if not validate_event(event):
+                # Invalid events do not consume IDs.
+                if not valid_event(event):
 
                     if (
                         isinstance(event, dict)
-                        and is_non_empty_string(
+                        and nonempty_string(
                             event.get("eventId")
                         )
                     ):
@@ -964,51 +1003,50 @@ def pipeline():
                     continue
 
                 result = process_event(
-                    session_state,
+                    session,
                     event,
                 )
 
                 if result == "accepted":
                     accepted.append(event["eventId"])
-
                 else:
                     ignored.append(event["eventId"])
 
         except ValueError as exc:
 
-            # Rollback the entire batch.
-            state[session] = snapshot
+            # Whole batch rollback.
+            SESSIONS[session_id] = before
 
             return jsonify({
                 "error": str(exc)
             }), 409
 
-        # -------------------------------------------------
-        # Final response.
-        # -------------------------------------------------
+        # =================================================
+        # Response
+        # =================================================
 
         return jsonify({
-            "revision": session_state["revision"],
+            "revision": session["revision"],
             "acceptedEventIds": accepted,
             "ignoredEventIds": ignored,
-            "nodes": build_nodes_response(session_state),
+            "nodes": response_nodes(session),
         })
 
 
-# ---------------------------------------------------------
-# Health endpoint
-# ---------------------------------------------------------
+# =========================================================
+# Local health check
+# =========================================================
 
 @app.route("/", methods=["GET"])
-def health():
+def index():
     return "pipeline controller running", 200
 
 
-# ---------------------------------------------------------
-
 if __name__ == "__main__":
+    import os
+
     app.run(
         host="0.0.0.0",
-        port=8000,
+        port=int(os.environ.get("PORT", 8000)),
         threaded=True,
     )
